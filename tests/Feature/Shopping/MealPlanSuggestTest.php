@@ -1417,3 +1417,39 @@ it('fills only the empty slots with the AI choice when the week is partially pla
         ->and($entries['2026-11-10']->recipe_id)->toBe($kept->id)
         ->and($entries['2026-11-11']->recipe_id)->toBe($wednesday->id);
 });
+
+it('varies the fallback proposal when the variation changes', function () {
+    [$user, $headers] = $this->userWithAuth();
+    suggestionRecipe($user->id, 'Receta A');
+    suggestionRecipe($user->id, 'Receta B');
+    suggestionRecipe($user->id, 'Receta C');
+    suggestionRecipe($user->id, 'Receta D');
+
+    $this->putJson('/api/shopping/menu/settings', [
+        'household_size' => 2,
+        'meal_types' => ['lunch'],
+        'plan_weekdays' => [1, 2, 3],
+        'excluded_terms' => [],
+        'new_recipes_per_week' => 0,
+    ], $headers)->assertOk();
+
+    config(['services.opencode.api_key' => '']);
+
+    $signature = function (int $variation) use ($headers): string {
+        $entries = $this->postJson(
+            "/api/shopping/menu/suggest/preview?week_start=2026-11-09&variation={$variation}",
+            [],
+            $headers,
+        )->assertOk()->json('data.entries');
+
+        return implode(',', array_column($entries, 'recipe_id'));
+    };
+
+    $proposals = [];
+
+    for ($variation = 0; $variation < 6; $variation++) {
+        $proposals[] = $signature($variation);
+    }
+
+    expect(count(array_unique($proposals)))->toBeGreaterThan(1);
+});

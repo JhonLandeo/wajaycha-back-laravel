@@ -57,6 +57,9 @@ final class SuggestMenuAction
     /** Cuántas comidas sin cocinar se reservan automáticamente en una sugerencia. */
     private const MAX_CARRY_OVER = 3;
 
+    /** Cuántas alternativas casi empatadas entran en la rotación de variedad. */
+    private const VARIATION_WINDOW = 3;
+
     /** @var array<int, \App\Models\ConsumptionHabit> */
     private array $habits = [];
 
@@ -97,7 +100,7 @@ final class SuggestMenuAction
      *
      * @return array{source: 'ai'|'fallback', week: PlanningWeek, entries: \Illuminate\Database\Eloquent\Collection<int, \App\Models\MealPlanEntry>}
      */
-    public function preview(int $userId, string $weekStart): array
+    public function preview(int $userId, string $weekStart, int $variation = 0): array
     {
         $asOf = CarbonImmutable::now();
         $week = PlanningWeek::forWeekStarting(
@@ -108,7 +111,7 @@ final class SuggestMenuAction
         DB::beginTransaction();
 
         try {
-            $source = $this->execute($userId, $week->startsOn->toDateString());
+            $source = $this->execute($userId, $week->startsOn->toDateString(), $variation);
             $today = $week->asOf->setTimezone('America/Lima')->toDateString();
             $entries = $this->mealPlanRepository->entriesForWeek($userId, $week->startsOn, $week->endsOn)
                 ->filter(fn ($entry): bool => $entry->plan_date->toDateString() >= $today)
@@ -123,7 +126,7 @@ final class SuggestMenuAction
     /**
      * @return 'ai'|'fallback'
      */
-    public function execute(int $userId, string $weekStart): string
+    public function execute(int $userId, string $weekStart, int $variation = 0): string
     {
         $asOf = CarbonImmutable::now();
         $week = PlanningWeek::forWeekStarting(CarbonImmutable::parse($weekStart, 'America/Lima'), $asOf);
@@ -282,7 +285,7 @@ final class SuggestMenuAction
             array_values($existing),
         );
 
-        DB::transaction(function () use ($userId, $week, $settings, $days, $meals, $candidates, $selected, $pinned, $pinnedIds, &$available, &$usage, &$slotRecipe, $priorityOrder): void {
+        DB::transaction(function () use ($userId, $week, $settings, $days, $meals, $candidates, $selected, $pinned, $pinnedIds, $variation, &$available, &$usage, &$slotRecipe, $priorityOrder): void {
             $this->mealPlanRepository->clearWeekFromExcept(
                 $userId,
                 $week->startsOn,
@@ -337,6 +340,7 @@ final class SuggestMenuAction
                         $settings,
                         $priorityOrder,
                         $sharedProductIds,
+                        $variation,
                     );
 
                     if ($pick === null) {
@@ -1250,6 +1254,7 @@ PROMPT;
         MealPlanSettings $settings,
         array $priorityOrder,
         array $sharedProductIds,
+        int $variation = 0,
     ): ?array {
         if ($candidates === []) {
             return null;
@@ -1390,7 +1395,17 @@ PROMPT;
             return $scoreB <=> $scoreA ?: $a['recipe']->name <=> $b['recipe']->name;
         });
 
-        return $evaluated[0];
+        if ($variation <= 0 || count($evaluated) === 1) {
+            return $evaluated[0];
+        }
+
+        // Rota entre las mejores alternativas casi empatadas. La primera
+        // propuesta (variation 0) sigue eligiendo la mejor; las siguientes
+        // muestran otra opción sin bajar de la ventana de calidad.
+        $window = array_slice($evaluated, 0, min(self::VARIATION_WINDOW, count($evaluated)));
+        $offset = ($variation + abs(crc32($date.'|'.$meal))) % count($window);
+
+        return $window[$offset];
     }
 
     /**

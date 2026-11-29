@@ -67,7 +67,8 @@ final class MealPlanController extends Controller
     {
         $userId = (int) Auth::id();
         $week = $this->weekFrom($request);
-        $source = $this->suggestMenu->execute($userId, $week->startsOn->toDateString());
+        $variation = max(0, (int) $request->input('variation', 0));
+        $source = $this->suggestMenu->execute($userId, $week->startsOn->toDateString(), $variation);
 
         return response()->json([
             'data' => $this->menuPayload($userId, $week),
@@ -79,7 +80,8 @@ final class MealPlanController extends Controller
     {
         $userId = (int) Auth::id();
         $week = $this->weekFrom($request);
-        $preview = $this->suggestMenu->preview($userId, $week->startsOn->toDateString());
+        $variation = max(0, (int) $request->input('variation', 0));
+        $preview = $this->suggestMenu->preview($userId, $week->startsOn->toDateString(), $variation);
         $settings = $this->repository->settingsFor($userId);
 
         return response()->json([
