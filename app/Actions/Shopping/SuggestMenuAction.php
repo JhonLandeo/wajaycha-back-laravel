@@ -207,38 +207,89 @@ final class SuggestMenuAction
 
         $available = $this->pantryAvailabilityByProduct($pantry, $asOf);
         $priorityOrder = $this->pantryPriority->orderedProductIds($pantry, $asOf);
+        // Las comidas ya agendadas se conservan: la sugerencia solo rellena los
+        // huecos vacíos. Se siembran uso y ranura para que la IA y el fallback
+        // no repitan un plato que ya está en la semana.
+        $existing = $this->existingEntriesFor($userId, $week, $days, $meals);
+        $pinned = array_fill_keys(array_keys($existing), true);
+
         $usage = [];
         $slotRecipe = [];
-        $carryOver = $this->reservePendingMeals(
-            $userId,
-            $week,
-            $settings,
-            $days,
-            $meals,
-            $candidates,
-            $available,
-            $usage,
-            $slotRecipe,
-        );
-        $reserved = array_fill_keys(array_keys($carryOver), true);
-        $aiSelected = $this->fromAi(
-            $week,
-            $settings,
-            $days,
-            $meals,
-            $candidates,
-            $pantry,
-            $available,
-            $usage,
-            $slotRecipe,
-            $priorityOrder,
-            $reserved,
-        );
+
+        foreach ($existing as $key => $entry) {
+            $recipeId = (int) $entry->recipe_id;
+            $drinkId = (int) ($entry->drink_recipe_id ?? 0);
+
+            if ($recipeId > 0) {
+                $slotRecipe[$key] = $recipeId;
+                $usage[$recipeId] = ($usage[$recipeId] ?? 0) + 1;
+            }
+
+            if ($drinkId > 0) {
+                $usage[$drinkId] = ($usage[$drinkId] ?? 0) + 1;
+            }
+        }
+
+        $openSlots = [];
+
+        foreach ($days as $date) {
+            foreach ($meals as $meal) {
+                $key = $date.'|'.$meal;
+
+                if (! isset($existing[$key])) {
+                    $openSlots[$key] = true;
+                }
+            }
+        }
+
+        $carryOver = [];
+
+        if ($openSlots !== []) {
+            $carryOver = $this->reservePendingMeals(
+                $userId,
+                $week,
+                $settings,
+                $days,
+                $meals,
+                $candidates,
+                $available,
+                $usage,
+                $slotRecipe,
+            );
+        }
+
+        $reserved = array_fill_keys(array_keys($carryOver), true) + $pinned;
+
+        $aiSelected = $openSlots === []
+            ? []
+            : $this->fromAi(
+                $week,
+                $settings,
+                $days,
+                $meals,
+                $candidates,
+                $pantry,
+                $available,
+                $usage,
+                $slotRecipe,
+                $priorityOrder,
+                $reserved,
+            );
         $selected = $carryOver + $aiSelected;
         $source = $aiSelected === [] ? 'fallback' : 'ai';
+        $pinnedIds = array_map(
+            static fn (MealPlanEntry $entry): int => (int) $entry->id,
+            array_values($existing),
+        );
 
-        DB::transaction(function () use ($userId, $week, $settings, $days, $meals, $candidates, $selected, &$available, &$usage, &$slotRecipe, $priorityOrder): void {
-            $this->mealPlanRepository->clearWeekFrom($userId, $week->startsOn, $week->endsOn, $week->asOf);
+        DB::transaction(function () use ($userId, $week, $settings, $days, $meals, $candidates, $selected, $pinned, $pinnedIds, &$available, &$usage, &$slotRecipe, $priorityOrder): void {
+            $this->mealPlanRepository->clearWeekFromExcept(
+                $userId,
+                $week->startsOn,
+                $week->endsOn,
+                $week->asOf,
+                $pinnedIds,
+            );
 
             $created = [];
             foreach ($selected as $key => $choice) {
@@ -260,19 +311,19 @@ final class SuggestMenuAction
 
             // En ahorro, la cena usa las sobras del almuerzo antes de programar
             // sobras para otro día. Así la porción extra no se cuenta dos veces.
-            $this->applySaveMoneyLunchLeftovers($userId, $settings, $days, $meals, $created);
+            $this->applySaveMoneyLunchLeftovers($userId, $settings, $days, $meals, $created, $pinned);
 
             // Antes de rellenar, convertir las porciones extra de la IA en sobras.
             // Si se rellenara primero, cada día tendría una receta y ninguna sobra
             // encontraría un hueco.
-            $created = $this->scheduleLeftovers($userId, $settings, $days, $meals, $created);
+            $created = $this->scheduleLeftovers($userId, $settings, $days, $meals, $created, $pinned);
 
             foreach ($days as $date) {
                 $sharedProductIds = $this->sharedProductIdsForDate($created, $date);
 
                 foreach ($meals as $meal) {
                     $key = $date.'|'.$meal;
-                    if (isset($created[$key])) {
+                    if (isset($created[$key]) || isset($pinned[$key])) {
                         continue;
                     }
 
@@ -345,10 +396,38 @@ final class SuggestMenuAction
                 }
             }
 
-            $this->applySaveMoneyLunchLeftovers($userId, $settings, $days, $meals, $created);
+            $this->applySaveMoneyLunchLeftovers($userId, $settings, $days, $meals, $created, $pinned);
         });
 
         return $source;
+    }
+
+    /**
+     * Entradas que ya ocupan una ranura de la semana y no deben regenerarse.
+     * Solo cuenta lo que todavía está por delante: el pasado es historia.
+     *
+     * @param  array<int, string>  $days
+     * @param  array<int, string>  $meals
+     * @return array<string, MealPlanEntry>
+     */
+    private function existingEntriesFor(int $userId, PlanningWeek $week, array $days, array $meals): array
+    {
+        $dates = array_fill_keys($days, true);
+        $mealValues = array_fill_keys($meals, true);
+        $entries = [];
+
+        foreach ($this->mealPlanRepository->entriesForWeek($userId, $week->startsOn, $week->endsOn) as $entry) {
+            $date = $entry->plan_date->toDateString();
+            $meal = $entry->meal_type->value;
+
+            if (! isset($dates[$date]) || ! isset($mealValues[$meal])) {
+                continue;
+            }
+
+            $entries[$date.'|'.$meal] = $entry;
+        }
+
+        return $entries;
     }
 
     /**
@@ -396,7 +475,9 @@ final class SuggestMenuAction
             $recipeId = (int) $entry->recipe_id;
             $meal = $entry->meal_type->value;
 
-            if (isset($seenRecipes[$recipeId]) || ! in_array($meal, $meals, true)) {
+            if (isset($seenRecipes[$recipeId])
+                || ($usage[$recipeId] ?? 0) >= self::MAX_RECIPE_OCCURRENCES
+                || ! in_array($meal, $meals, true)) {
                 continue;
             }
 
@@ -1779,6 +1860,7 @@ PROMPT;
      * @param  array<int, string>  $days
      * @param  array<int, string>  $meals
      * @param  array<string, \App\Models\MealPlanEntry>  $created
+     * @param  array<string, true>  $pinned
      */
     private function applySaveMoneyLunchLeftovers(
         int $userId,
@@ -1786,6 +1868,7 @@ PROMPT;
         array $days,
         array $meals,
         array &$created,
+        array $pinned,
     ): void {
         if (($settings->menu_strategy ?? MenuStrategy::Balanced) !== MenuStrategy::SaveMoney
             || ! in_array('lunch', $meals, true)
@@ -1796,6 +1879,10 @@ PROMPT;
         $household = (int) $settings->household_size;
 
         foreach ($days as $date) {
+            if (isset($pinned[$date.'|dinner'])) {
+                continue;
+            }
+
             $lunch = $created[$date.'|lunch'] ?? null;
 
             if ($lunch === null
@@ -1988,6 +2075,7 @@ PROMPT;
      * @param  array<int, string>  $days
      * @param  array<int, string>  $meals
      * @param  array<string, \App\Models\MealPlanEntry>  $created
+     * @param  array<string, true>  $pinned
      * @return array<string, \App\Models\MealPlanEntry>
      */
     private function scheduleLeftovers(
@@ -1996,6 +2084,7 @@ PROMPT;
         array $days,
         array $meals,
         array $created,
+        array $pinned,
     ): array {
         foreach ($created as $key => $entry) {
             $extra = $entry->cook_servings - $entry->servings;
@@ -2015,7 +2104,12 @@ PROMPT;
             }
 
             $nextDate = CarbonImmutable::parse($date, 'America/Lima')->addDay()->toDateString();
-            if (! in_array($nextDate, $days, true) || ! in_array($meal, $meals, true) || isset($created[$nextDate.'|'.$meal])) {
+            $nextKey = $nextDate.'|'.$meal;
+
+            if (! in_array($nextDate, $days, true)
+                || ! in_array($meal, $meals, true)
+                || isset($created[$nextKey])
+                || isset($pinned[$nextKey])) {
                 continue;
             }
 

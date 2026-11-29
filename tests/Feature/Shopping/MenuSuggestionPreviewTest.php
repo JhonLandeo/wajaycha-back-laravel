@@ -411,3 +411,181 @@ it('aplica una receta IA que ya existe sin intentar crearla de nuevo', function 
     expect(Recipe::query()->where('origin', 'ai')->count())->toBe(1)
         ->and(MealPlanEntry::query()->where('user_id', $user->id)->sole()->recipe_id)->toBe($recipe->id);
 });
+
+it('keeps an already planned meal and only fills the empty slots', function () {
+    [$user, $headers] = $this->userWithAuth();
+    [$kept] = previewRecipe($user->id);
+    previewRecipe($user->id);
+    previewRecipe($user->id);
+
+    $this->putJson('/api/shopping/menu/settings', [
+        'household_size' => 2,
+        'meal_types' => ['lunch'],
+        'plan_weekdays' => [1, 2, 3],
+        'excluded_terms' => [],
+        'new_recipes_per_week' => 0,
+    ], $headers)->assertOk();
+
+    $existing = MealPlanEntry::factory()->create([
+        'user_id' => $user->id,
+        'recipe_id' => $kept->id,
+        'plan_date' => '2026-11-10',
+        'meal_type' => 'lunch',
+        'kind' => 'recipe',
+        'status' => 'planned',
+        'servings' => 2,
+        'cook_servings' => 2,
+    ]);
+
+    config(['services.opencode.api_key' => '']);
+
+    $preview = $this->postJson('/api/shopping/menu/suggest/preview?week_start=2026-11-09', [], $headers)
+        ->assertOk()
+        ->assertJsonCount(3, 'data.entries')
+        ->json('data.entries');
+
+    $keptPreview = collect($preview)->firstWhere('plan_date', '2026-11-10');
+
+    expect($keptPreview)->not->toBeNull()
+        ->and($keptPreview['id'])->toBe($existing->id)
+        ->and($keptPreview['recipe_id'])->toBe($kept->id);
+
+    $filled = collect($preview)
+        ->whereIn('plan_date', ['2026-11-09', '2026-11-11'])
+        ->pluck('recipe_id')
+        ->all();
+
+    expect($filled)->toHaveCount(2)
+        ->and($filled)->not->toContain($kept->id);
+
+    $this->postJson('/api/shopping/menu/suggest/apply', [
+        'week_start' => '2026-11-09',
+        'entries' => $preview,
+    ], $headers)->assertOk();
+
+    $preserved = MealPlanEntry::query()->whereKey($existing->id)->first();
+
+    expect($preserved)->not->toBeNull()
+        ->and($preserved?->recipe_id)->toBe($kept->id)
+        ->and($preserved?->plan_date->toDateString())->toBe('2026-11-10')
+        ->and(MealPlanEntry::query()->where('user_id', $user->id)->count())->toBe(3);
+});
+
+it('keeps a meal that was already reprogrammed into the week', function () {
+    [$user, $headers] = $this->userWithAuth();
+    [$pending] = previewRecipe($user->id);
+    previewRecipe($user->id);
+
+    $source = MealPlanEntry::factory()->create([
+        'user_id' => $user->id,
+        'recipe_id' => $pending->id,
+        'plan_date' => '2026-11-08',
+        'meal_type' => 'lunch',
+        'kind' => 'recipe',
+        'status' => 'planned',
+        'servings' => 2,
+        'cook_servings' => 2,
+    ]);
+
+    $child = MealPlanEntry::factory()->create([
+        'user_id' => $user->id,
+        'recipe_id' => $pending->id,
+        'plan_date' => '2026-11-10',
+        'meal_type' => 'lunch',
+        'kind' => 'recipe',
+        'status' => 'planned',
+        'servings' => 2,
+        'cook_servings' => 2,
+        'rescheduled_from_entry_id' => $source->id,
+    ]);
+
+    $this->putJson('/api/shopping/menu/settings', [
+        'household_size' => 2,
+        'meal_types' => ['lunch'],
+        'plan_weekdays' => [1, 2],
+        'excluded_terms' => [],
+        'new_recipes_per_week' => 0,
+    ], $headers)->assertOk();
+
+    config(['services.opencode.api_key' => '']);
+
+    $preview = $this->postJson('/api/shopping/menu/suggest/preview?week_start=2026-11-09', [], $headers)
+        ->assertOk()
+        ->assertJsonCount(2, 'data.entries')
+        ->json('data.entries');
+
+    $kept = collect($preview)->firstWhere('plan_date', '2026-11-10');
+
+    expect($kept)->not->toBeNull()
+        ->and($kept['id'])->toBe($child->id)
+        ->and($kept['recipe_id'])->toBe($pending->id)
+        ->and($kept['rescheduled_from']['id'] ?? null)->toBe($source->id);
+
+    $this->postJson('/api/shopping/menu/suggest/apply', [
+        'week_start' => '2026-11-09',
+        'entries' => $preview,
+    ], $headers)->assertOk();
+
+    $preserved = MealPlanEntry::query()->whereKey($child->id)->first();
+
+    expect($preserved)->not->toBeNull()
+        ->and($preserved?->rescheduled_from_entry_id)->toBe($source->id)
+        ->and(MealPlanEntry::query()->where('user_id', $user->id)->where('plan_date', '2026-11-09')->exists())->toBeTrue();
+});
+
+it('deletes a preserved meal that the reviewed proposal no longer includes', function () {
+    [$user, $headers] = $this->userWithAuth();
+    [$kept] = previewRecipe($user->id);
+    [$removed] = previewRecipe($user->id);
+    previewRecipe($user->id);
+
+    $this->putJson('/api/shopping/menu/settings', [
+        'household_size' => 2,
+        'meal_types' => ['lunch'],
+        'plan_weekdays' => [1, 2, 3],
+        'excluded_terms' => [],
+        'new_recipes_per_week' => 0,
+    ], $headers)->assertOk();
+
+    $monday = MealPlanEntry::factory()->create([
+        'user_id' => $user->id,
+        'recipe_id' => $kept->id,
+        'plan_date' => '2026-11-09',
+        'meal_type' => 'lunch',
+        'kind' => 'recipe',
+        'status' => 'planned',
+        'servings' => 2,
+        'cook_servings' => 2,
+    ]);
+
+    $tuesday = MealPlanEntry::factory()->create([
+        'user_id' => $user->id,
+        'recipe_id' => $removed->id,
+        'plan_date' => '2026-11-10',
+        'meal_type' => 'lunch',
+        'kind' => 'recipe',
+        'status' => 'planned',
+        'servings' => 2,
+        'cook_servings' => 2,
+    ]);
+
+    config(['services.opencode.api_key' => '']);
+
+    $preview = $this->postJson('/api/shopping/menu/suggest/preview?week_start=2026-11-09', [], $headers)
+        ->assertOk()
+        ->json('data.entries');
+
+    $reviewed = array_values(array_filter(
+        $preview,
+        static fn (array $entry): bool => $entry['plan_date'] !== '2026-11-10',
+    ));
+
+    $this->postJson('/api/shopping/menu/suggest/apply', [
+        'week_start' => '2026-11-09',
+        'entries' => $reviewed,
+    ], $headers)->assertOk();
+
+    expect(MealPlanEntry::query()->whereKey($monday->id)->exists())->toBeTrue()
+        ->and(MealPlanEntry::query()->whereKey($tuesday->id)->exists())->toBeFalse()
+        ->and(MealPlanEntry::query()->where('user_id', $user->id)->count())->toBe(2);
+});

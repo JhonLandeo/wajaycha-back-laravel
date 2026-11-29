@@ -45,6 +45,14 @@ interface MealPlanRepositoryContract
      */
     public function clearWeekFrom(int $userId, CarbonImmutable $startsOn, CarbonImmutable $endsOn, CarbonImmutable $from): void;
 
+    /**
+     * Like `clearWeekFrom`, but keeps the given entries (the meals a new
+     * suggestion must preserve).
+     *
+     * @param  array<int, int>  $keepEntryIds
+     */
+    public function clearWeekFromExcept(int $userId, CarbonImmutable $startsOn, CarbonImmutable $endsOn, CarbonImmutable $from, array $keepEntryIds): void;
+
     public function clearDay(int $userId, CarbonImmutable $date): void;
 
     /** Servings already claimed by leftover entries of a source entry. */

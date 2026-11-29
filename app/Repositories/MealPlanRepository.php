@@ -149,6 +149,22 @@ final class MealPlanRepository implements MealPlanRepositoryContract
             ->delete();
     }
 
+    public function clearWeekFromExcept(int $userId, CarbonImmutable $startsOn, CarbonImmutable $endsOn, CarbonImmutable $from, array $keepEntryIds): void
+    {
+        $fromDate = $from->setTimezone('America/Lima')->startOfDay();
+        $start = $fromDate->greaterThan($startsOn) ? $fromDate : $startsOn;
+
+        $query = MealPlanEntry::query()
+            ->where('user_id', $userId)
+            ->whereBetween('plan_date', [$start->toDateString(), $endsOn->toDateString()]);
+
+        if ($keepEntryIds !== []) {
+            $query->whereNotIn('id', $keepEntryIds);
+        }
+
+        $query->delete();
+    }
+
     public function clearDay(int $userId, CarbonImmutable $date): void
     {
         MealPlanEntry::query()

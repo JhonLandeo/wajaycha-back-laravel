@@ -8,6 +8,7 @@ use App\DTOs\Shopping\PlanningWeek;
 use App\Enums\MealEntryKind;
 use App\Enums\MealEntryStatus;
 use App\Enums\RecipeCourse;
+use App\Models\MealPlanEntry;
 use App\Models\MealPlanSettings;
 use App\Models\Product;
 use App\Repositories\Contracts\MealPlanRepositoryContract;
@@ -63,6 +64,7 @@ final class ApplyMenuSuggestionAction
         }
 
         $normalized = $this->normalize($entries, $days, $meals);
+        usort($normalized, static fn (array $a, array $b): int => $a['plan_date'] <=> $b['plan_date']);
         $this->assertNoRepeatedRecipes($normalized);
 
         DB::transaction(function () use ($userId, $week, $settings, $productsById, $normalized, &$existingNames): void {
@@ -103,8 +105,22 @@ final class ApplyMenuSuggestionAction
                 }
             }
 
+            // Conserva las entradas que siguen en la propuesta (mismo id, mismo
+            // estado y sus consumos) y borra solo las que el usuario quitó.
+            $existing = $this->existingBySlot($userId, $week);
+            $proposalSlots = [];
+
+            foreach ($normalized as $entry) {
+                $proposalSlots[$entry['plan_date'].'|'.$entry['meal_type']] = true;
+            }
+
+            foreach ($existing as $key => $entry) {
+                if (! isset($proposalSlots[$key])) {
+                    $this->mealPlanRepository->deleteEntry($entry);
+                }
+            }
+
             $this->assertRescheduledSources($normalized, $userId);
-            $this->mealPlanRepository->clearWeekFrom($userId, $week->startsOn, $week->endsOn, $week->asOf);
 
             $newEntryIds = [];
 
@@ -120,13 +136,13 @@ final class ApplyMenuSuggestionAction
                     'plan_date' => $entry['plan_date'],
                     'meal_type' => $entry['meal_type'],
                     'kind' => $entry['kind']->value,
-                    'status' => 'planned',
+                    'status' => $this->statusFor($entry, $existing),
                     'recipe_id' => $recipeId,
                     'drink_recipe_id' => $drinkId,
                     'servings' => $entry['servings'],
                     'cook_servings' => $entry['cook_servings'],
                     'leftover_of_entry_id' => null,
-                    'rescheduled_from_entry_id' => $entry['rescheduled_from_entry_id'],
+                    'rescheduled_from_entry_id' => $this->remapRescheduledSource($entry['rescheduled_from_entry_id'], $newEntryIds),
                     'notes' => $entry['notes'],
                 ]);
 
@@ -139,23 +155,48 @@ final class ApplyMenuSuggestionAction
                 }
 
                 $sourceOldId = $entry['leftover_of_entry_id'];
-                $sourceNewId = $sourceOldId === null ? null : ($newEntryIds[$sourceOldId] ?? null);
 
-                if ($sourceNewId === null) {
+                if ($sourceOldId === null) {
                     throw ValidationException::withMessages([
                         'entries' => 'Una sobra apunta a una comida que ya no existe en la propuesta.',
                     ]);
                 }
 
                 $source = $this->findEntry($normalized, $sourceOldId);
+                $sourceNewId = $newEntryIds[$sourceOldId] ?? null;
+                $sourceRecipeId = null;
+                $sourceServings = 0;
+                $sourceCookServings = 0;
 
-                if ($source === null || $source['kind'] !== MealEntryKind::Recipe) {
-                    throw ValidationException::withMessages([
-                        'entries' => 'Una sobra no apunta a una receta de la propuesta.',
-                    ]);
+                if ($source !== null) {
+                    if ($source['kind'] !== MealEntryKind::Recipe) {
+                        throw ValidationException::withMessages([
+                            'entries' => 'Una sobra no apunta a una receta de la propuesta.',
+                        ]);
+                    }
+
+                    $sourceNewId ??= $sourceOldId;
+                    $sourceRecipeId = $source['recipe_id'] === null ? null : ($recipeMap[$source['recipe_id']] ?? null);
+                    $sourceServings = $source['servings'];
+                    $sourceCookServings = $source['cook_servings'];
+                } else {
+                    // La fuente puede ser una comida anterior al rango aplicado y
+                    // que sigue existiendo. La propuesta conserva la sobra.
+                    $persisted = $this->mealPlanRepository->findEntry($sourceOldId, $userId);
+
+                    if ($persisted === null || $persisted->kind !== MealEntryKind::Recipe) {
+                        throw ValidationException::withMessages([
+                            'entries' => 'Una sobra apunta a una comida que ya no existe.',
+                        ]);
+                    }
+
+                    $sourceNewId = (int) $persisted->id;
+                    $sourceRecipeId = $persisted->recipe_id === null ? null : (int) $persisted->recipe_id;
+                    $sourceServings = (int) $persisted->servings;
+                    $sourceCookServings = (int) $persisted->cook_servings;
                 }
 
-                $extra = max(0, $source['cook_servings'] - $source['servings']);
+                $extra = max(0, $sourceCookServings - $sourceServings);
 
                 if ($entry['servings'] > $extra) {
                     throw ValidationException::withMessages([
@@ -167,8 +208,8 @@ final class ApplyMenuSuggestionAction
                     'plan_date' => $entry['plan_date'],
                     'meal_type' => $entry['meal_type'],
                     'kind' => MealEntryKind::Leftover->value,
-                    'status' => 'planned',
-                    'recipe_id' => $source['recipe_id'] === null ? null : ($recipeMap[$source['recipe_id']] ?? null),
+                    'status' => $this->statusFor($entry, $existing),
+                    'recipe_id' => $sourceRecipeId,
                     'drink_recipe_id' => null,
                     'servings' => $entry['servings'],
                     'cook_servings' => 0,
@@ -236,7 +277,7 @@ final class ApplyMenuSuggestionAction
                 || $source->kind !== MealEntryKind::Recipe
                 || $source->status === MealEntryStatus::Cooked
                 || $source->plan_date->toDateString() >= $entry['plan_date']
-                || $source->rescheduledTo()->exists()) {
+                || $source->rescheduledTo()->whereKeyNot($entry['id'])->exists()) {
                 throw ValidationException::withMessages([
                     'entries' => 'La comida reprogramada ya no está disponible para moverla.',
                 ]);
@@ -438,6 +479,48 @@ final class ApplyMenuSuggestionAction
     }
 
     /**
+     * Entradas que ya viven en la ventana que se va a aplicar, por ranura.
+     *
+     * @return array<string, MealPlanEntry>
+     */
+    private function existingBySlot(int $userId, PlanningWeek $week): array
+    {
+        $today = $week->asOf->setTimezone('America/Lima')->toDateString();
+        $entries = [];
+
+        foreach ($this->mealPlanRepository->entriesForWeek($userId, $week->startsOn, $week->endsOn) as $entry) {
+            $date = $entry->plan_date->toDateString();
+
+            if ($date < $today) {
+                continue;
+            }
+
+            $entries[$date.'|'.$entry->meal_type->value] = $entry;
+        }
+
+        return $entries;
+    }
+
+    /**
+     * Una entrada conservada mantiene su estado de ejecución; una nueva nace
+     * como planificada. Si el tipo de comida cambió (por ejemplo una sobra que
+     * pasa a receta), no se arrastra un estado que ya no aplica.
+     *
+     * @param  array<string, mixed>  $entry
+     * @param  array<string, MealPlanEntry>  $existing
+     */
+    private function statusFor(array $entry, array $existing): string
+    {
+        $current = $existing[$entry['plan_date'].'|'.$entry['meal_type']] ?? null;
+
+        if ($current !== null && $current->kind === $entry['kind']) {
+            return $current->status->value;
+        }
+
+        return MealEntryStatus::Planned->value;
+    }
+
+    /**
      * @param  array<int, array<string, mixed>>  $entries
      * @return array<string, mixed>|null
      */
@@ -450,6 +533,21 @@ final class ApplyMenuSuggestionAction
         }
 
         return null;
+    }
+
+    /**
+     * Si la comida original también forma parte de la propuesta, se recrea con
+     * un id nuevo; el vínculo tiene que apuntar a ese id, no al anterior.
+     *
+     * @param  array<int, int>  $newEntryIds
+     */
+    private function remapRescheduledSource(?int $sourceOldId, array $newEntryIds): ?int
+    {
+        if ($sourceOldId === null) {
+            return null;
+        }
+
+        return $newEntryIds[$sourceOldId] ?? $sourceOldId;
     }
 
     private function fold(string $value): string
