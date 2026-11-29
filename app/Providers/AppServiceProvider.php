@@ -31,11 +31,6 @@ class AppServiceProvider extends ServiceProvider
         );
 
         $this->app->bind(
-            \App\Repositories\Contracts\RecurringChargeRepositoryContract::class,
-            \App\Repositories\RecurringChargeRepository::class
-        );
-
-        $this->app->bind(
             \App\Repositories\Contracts\DashboardRepositoryContract::class,
             \App\Repositories\DashboardRepository::class
         );
