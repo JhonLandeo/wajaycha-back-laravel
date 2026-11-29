@@ -32,7 +32,12 @@ class RecipeCatalogueSeeder extends Seeder
             ->get()
             ->keyBy('slug');
 
-        foreach (config('recipes.catalogue', []) as $data) {
+        $catalogue = array_merge(
+            config('recipes.catalogue', []),
+            config('recipes_healthy.catalogue', []),
+        );
+
+        foreach ($catalogue as $data) {
             $ingredients = [];
 
             foreach ($data['ingredients'] as $ingredient) {

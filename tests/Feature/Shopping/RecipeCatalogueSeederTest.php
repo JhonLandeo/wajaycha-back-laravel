@@ -54,3 +54,20 @@ it('seeds the shared recipe catalogue idempotently and maps ingredients to produ
 
     expect($partial->pluck('name')->all())->toBe([]);
 });
+
+it('seeds the healthy expansion for breakfast, lunch and dinner', function () {
+    $this->seed(ProductCatalogueSeeder::class);
+    $this->seed(RecipeCatalogueSeeder::class);
+
+    expect(Recipe::where('slug', 'tortilla-de-espinaca-con-pollo')->exists())->toBeTrue()
+        ->and(Recipe::where('slug', 'chaufa-de-quinua-y-pollo')->exists())->toBeTrue()
+        ->and(Recipe::where('slug', 'pizza-de-coliflor')->exists())->toBeTrue()
+        ->and(Recipe::where('slug', 'batido-de-mango-y-avena')->sole()->course->value)->toBe('drink');
+
+    expect(Recipe::whereNull('user_id')->get()
+        ->filter(fn (Recipe $recipe): bool => in_array('breakfast', $recipe->meal_types, true))->count())->toBeGreaterThan(25)
+        ->and(Recipe::whereNull('user_id')->get()
+            ->filter(fn (Recipe $recipe): bool => in_array('lunch', $recipe->meal_types, true))->count())->toBeGreaterThan(45)
+        ->and(Recipe::whereNull('user_id')->get()
+            ->filter(fn (Recipe $recipe): bool => in_array('dinner', $recipe->meal_types, true))->count())->toBeGreaterThan(45);
+});
