@@ -1358,3 +1358,62 @@ it('prefiere lo que el usuario cocino y evita lo que salto en el historial', fun
         ->assertOk()
         ->assertJsonPath('data.entries.0.recipe.name', 'Cocinada seguido');
 });
+
+it('fills only the empty slots with the AI choice when the week is partially planned', function () {
+    [$user, $headers] = $this->userWithAuth();
+    [$kept] = suggestionRecipe($user->id, 'Receta fija');
+    [$monday] = suggestionRecipe($user->id, 'Receta lunes');
+    [$wednesday] = suggestionRecipe($user->id, 'Receta miércoles');
+
+    $this->putJson('/api/shopping/menu/settings', [
+        'household_size' => 2,
+        'meal_types' => ['lunch'],
+        'plan_weekdays' => [1, 2, 3],
+        'excluded_terms' => [],
+    ], $headers)->assertOk();
+
+    $existing = MealPlanEntry::factory()->create([
+        'user_id' => $user->id,
+        'recipe_id' => $kept->id,
+        'plan_date' => '2026-11-10',
+        'meal_type' => 'lunch',
+        'kind' => 'recipe',
+        'status' => 'planned',
+        'servings' => 2,
+        'cook_servings' => 2,
+    ]);
+
+    $aiJson = json_encode([
+        'days' => [
+            ['date' => '2026-11-09', 'meals' => ['lunch' => ['recipe_id' => $monday->id, 'cook_servings' => 2]]],
+            ['date' => '2026-11-10', 'meals' => ['lunch' => ['recipe_id' => $kept->id, 'cook_servings' => 2]]],
+            ['date' => '2026-11-11', 'meals' => ['lunch' => ['recipe_id' => $wednesday->id, 'cook_servings' => 2]]],
+        ],
+    ]);
+
+    config([
+        'services.opencode.api_key' => 'test-key',
+        'services.opencode.base_url' => 'https://opencode.test/go',
+        'services.opencode.model' => 'test-model',
+    ]);
+    Http::fake([
+        'opencode.test/*' => Http::response([
+            'candidates' => [['content' => ['parts' => [['text' => $aiJson]]]]],
+        ]),
+    ]);
+
+    $this->postJson('/api/shopping/menu/suggest?week_start=2026-11-09', [], $headers)
+        ->assertOk()
+        ->assertJsonPath('source', 'ai')
+        ->assertJsonCount(3, 'data.entries');
+
+    $entries = MealPlanEntry::where('user_id', $user->id)
+        ->get()
+        ->keyBy(fn (MealPlanEntry $entry): string => $entry->plan_date->toDateString());
+
+    expect($entries)->toHaveCount(3)
+        ->and($entries['2026-11-09']->recipe_id)->toBe($monday->id)
+        ->and($entries['2026-11-10']->id)->toBe($existing->id)
+        ->and($entries['2026-11-10']->recipe_id)->toBe($kept->id)
+        ->and($entries['2026-11-11']->recipe_id)->toBe($wednesday->id);
+});
