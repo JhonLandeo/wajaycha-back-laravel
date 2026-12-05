@@ -102,6 +102,8 @@ return [
         ['slug' => 'lechuga', 'name' => 'Lechuga', 'unit' => 'unidad', 'calories_kcal' => 45, 'protein_g' => 4, 'carbs_g' => 9, 'fat_g' => 1, 'shelf_life_days' => 5],
         ['slug' => 'miel', 'name' => 'Miel', 'unit' => 'kg', 'calories_kcal' => 3040, 'protein_g' => 0, 'carbs_g' => 824, 'fat_g' => 0],
         ['slug' => 'mostaza', 'name' => 'Mostaza', 'unit' => 'kg', 'calories_kcal' => 660, 'protein_g' => 40, 'carbs_g' => 50, 'fat_g' => 34, 'shelf_life_days' => 180],
+        ['slug' => 'papaya', 'name' => 'Papaya', 'unit' => 'kg', 'calories_kcal' => 430, 'protein_g' => 5, 'carbs_g' => 108, 'fat_g' => 2, 'shelf_life_days' => 5],
+        ['slug' => 'fresa', 'name' => 'Fresa', 'unit' => 'kg', 'calories_kcal' => 320, 'protein_g' => 7, 'carbs_g' => 77, 'fat_g' => 3, 'shelf_life_days' => 3],
     ],
 
 ];

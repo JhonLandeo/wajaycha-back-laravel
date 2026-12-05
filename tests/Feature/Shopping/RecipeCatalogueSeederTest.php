@@ -62,7 +62,9 @@ it('seeds the healthy expansion for breakfast, lunch and dinner', function () {
     expect(Recipe::where('slug', 'tortilla-de-espinaca-con-pollo')->exists())->toBeTrue()
         ->and(Recipe::where('slug', 'chaufa-de-quinua-y-pollo')->exists())->toBeTrue()
         ->and(Recipe::where('slug', 'pizza-de-coliflor')->exists())->toBeTrue()
-        ->and(Recipe::where('slug', 'batido-de-mango-y-avena')->sole()->course->value)->toBe('drink');
+        ->and(Recipe::where('slug', 'batido-de-mango-y-avena')->sole()->course->value)->toBe('drink')
+        ->and(Recipe::where('slug', 'jugo-de-papaya')->sole()->course->value)->toBe('drink')
+        ->and(Recipe::where('slug', 'batido-de-platano')->sole()->required_equipment)->toContain('blender');
 
     expect(Recipe::whereNull('user_id')->get()
         ->filter(fn (Recipe $recipe): bool => in_array('breakfast', $recipe->meal_types, true))->count())->toBeGreaterThan(25)
