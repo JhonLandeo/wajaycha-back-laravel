@@ -20,7 +20,19 @@ final class MealPlanPresenter
 {
     public function __construct(
         private readonly NutritionCalculator $nutrition,
+        private readonly MenuDayNutritionValidator $dayNutrition,
     ) {}
+
+    /**
+     * Resumen nutricional por día (por persona) y validación contra el objetivo.
+     *
+     * @param  iterable<MealPlanEntry>  $entries
+     * @return array<int, array<string, mixed>>
+     */
+    public function dayNutrition(iterable $entries, MealPlanSettings $settings): array
+    {
+        return $this->dayNutrition->summarize($entries, $settings);
+    }
 
     /**
      * @return array{starts_on: string, ends_on: string}

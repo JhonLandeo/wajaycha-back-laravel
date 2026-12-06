@@ -1453,3 +1453,75 @@ it('varies the fallback proposal when the variation changes', function () {
 
     expect(count(array_unique($proposals)))->toBeGreaterThan(1);
 });
+
+it('prefiere una bebida que no repite la base del plato principal', function () {
+    [$user, $headers] = $this->userWithAuth();
+
+    $quinoa = Product::factory()->create(['name' => 'Quinua compartida', 'unit' => 'kg']);
+    $milk = Product::factory()->create(['name' => 'Leche', 'unit' => 'kg']);
+
+    $main = Recipe::factory()->create([
+        'user_id' => $user->id,
+        'name' => 'Quinua atamalada',
+        'meal_types' => ['breakfast'],
+        'course' => 'main',
+        'base_servings' => 2,
+        'prep_minutes' => 30,
+    ]);
+    RecipeIngredient::factory()->create([
+        'recipe_id' => $main->id,
+        'product_id' => $quinoa->id,
+        'quantity' => 0.2,
+        'unit' => 'kg',
+    ]);
+
+    $redundant = Recipe::factory()->create([
+        'user_id' => $user->id,
+        'name' => 'Quinua con leche',
+        'meal_types' => ['breakfast'],
+        'course' => 'drink',
+        'base_servings' => 2,
+        'prep_minutes' => 10,
+    ]);
+    RecipeIngredient::factory()->create([
+        'recipe_id' => $redundant->id,
+        'product_id' => $quinoa->id,
+        'quantity' => 0.1,
+        'unit' => 'kg',
+    ]);
+
+    $drink = Recipe::factory()->create([
+        'user_id' => $user->id,
+        'name' => 'Leche caliente',
+        'meal_types' => ['breakfast'],
+        'course' => 'drink',
+        'base_servings' => 2,
+        'prep_minutes' => 5,
+    ]);
+    RecipeIngredient::factory()->create([
+        'recipe_id' => $drink->id,
+        'product_id' => $milk->id,
+        'quantity' => 0.5,
+        'unit' => 'kg',
+    ]);
+
+    $this->putJson('/api/shopping/menu/settings', [
+        'household_size' => 2,
+        'meal_types' => ['breakfast'],
+        'plan_weekdays' => [1],
+        'excluded_terms' => [],
+        'new_recipes_per_week' => 0,
+    ], $headers)->assertOk();
+
+    config(['services.opencode.api_key' => '']);
+
+    $this->postJson('/api/shopping/menu/suggest?week_start=2026-11-09', [], $headers)
+        ->assertOk()
+        ->assertJsonPath('source', 'fallback')
+        ->assertJsonPath('data.entries.0.recipe.name', 'Quinua atamalada')
+        ->assertJsonPath('data.entries.0.drink_recipe.name', 'Leche caliente');
+
+    $entry = MealPlanEntry::query()->where('user_id', $user->id)->sole();
+
+    expect($entry->drink_recipe_id)->toBe($drink->id);
+});

@@ -497,3 +497,117 @@ it('prefiere una alternativa que reutiliza un producto del mismo dia', function 
         ->assertOk()
         ->assertJsonPath('data.recipe.name', 'Almuerzo con quinua alternativa');
 });
+
+it('valida el total calórico del día contra el objetivo con tolerancia', function () {
+    [$user, $headers] = $this->userWithAuth();
+    $recipe = nutritionRecipe($user->id, 'Almuerzo balanceado', 'lunch', [
+        'calories_kcal' => 3600,
+        'protein_g' => 70,
+        'carbs_g' => 780,
+        'fat_g' => 8,
+    ]);
+
+    $this->putJson('/api/shopping/menu/settings', [
+        'household_size' => 2,
+        'meal_types' => ['lunch'],
+        'plan_weekdays' => [1],
+        'excluded_terms' => [],
+        'daily_calorie_target' => 900,
+    ], $headers)->assertOk();
+
+    MealPlanEntry::factory()->create([
+        'user_id' => $user->id,
+        'plan_date' => '2026-11-09',
+        'meal_type' => 'lunch',
+        'recipe_id' => $recipe->id,
+        'servings' => 2,
+        'cook_servings' => 2,
+    ]);
+
+    $this->getJson('/api/shopping/menu?week_start=2026-11-09', $headers)
+        ->assertOk()
+        ->assertJsonPath('data.day_nutrition.0.date', '2026-11-09')
+        ->assertJsonPath('data.day_nutrition.0.calories_kcal', 900)
+        ->assertJsonPath('data.day_nutrition.0.target_kcal', 900)
+        ->assertJsonPath('data.day_nutrition.0.status', 'dentro')
+        ->assertJsonPath('data.day_nutrition.0.is_complete', true);
+});
+
+it('marca el día como exceso cuando supera el objetivo fuera de la tolerancia', function () {
+    [$user, $headers] = $this->userWithAuth();
+    $recipe = nutritionRecipe($user->id, 'Almuerzo cargado', 'lunch', [
+        'calories_kcal' => 3600,
+        'protein_g' => 70,
+        'carbs_g' => 780,
+        'fat_g' => 8,
+    ]);
+
+    $this->putJson('/api/shopping/menu/settings', [
+        'household_size' => 2,
+        'meal_types' => ['lunch'],
+        'plan_weekdays' => [1],
+        'excluded_terms' => [],
+        'daily_calorie_target' => 800,
+    ], $headers)->assertOk();
+
+    MealPlanEntry::factory()->create([
+        'user_id' => $user->id,
+        'plan_date' => '2026-11-09',
+        'meal_type' => 'lunch',
+        'recipe_id' => $recipe->id,
+        'servings' => 2,
+        'cook_servings' => 2,
+    ]);
+
+    $this->getJson('/api/shopping/menu?week_start=2026-11-09', $headers)
+        ->assertOk()
+        ->assertJsonPath('data.day_nutrition.0.status', 'exceso')
+        ->assertJsonPath('data.day_nutrition.0.deviation_pct', 12.5);
+});
+
+it('no juzga el día cuando hay productos sin datos nutricionales', function () {
+    [$user, $headers] = $this->userWithAuth();
+    $product = Product::factory()->create([
+        'unit' => 'kg',
+        'calories_kcal' => null,
+        'protein_g' => null,
+        'carbs_g' => null,
+        'fat_g' => null,
+    ]);
+    $recipe = Recipe::factory()->create([
+        'user_id' => $user->id,
+        'name' => 'Receta sin datos',
+        'meal_types' => ['lunch'],
+        'base_servings' => 2,
+    ]);
+    RecipeIngredient::factory()->create([
+        'recipe_id' => $recipe->id,
+        'product_id' => $product->id,
+        'quantity' => 0.5,
+        'unit' => 'kg',
+        'is_optional' => false,
+    ]);
+
+    $this->putJson('/api/shopping/menu/settings', [
+        'household_size' => 2,
+        'meal_types' => ['lunch'],
+        'plan_weekdays' => [1],
+        'excluded_terms' => [],
+        'daily_calorie_target' => 1800,
+    ], $headers)->assertOk();
+
+    MealPlanEntry::factory()->create([
+        'user_id' => $user->id,
+        'plan_date' => '2026-11-09',
+        'meal_type' => 'lunch',
+        'recipe_id' => $recipe->id,
+        'servings' => 2,
+        'cook_servings' => 2,
+    ]);
+
+    $this->getJson('/api/shopping/menu?week_start=2026-11-09', $headers)
+        ->assertOk()
+        ->assertJsonPath('data.day_nutrition.0.status', 'incompleto')
+        ->assertJsonPath('data.day_nutrition.0.is_complete', false)
+        ->assertJsonPath('data.day_nutrition.0.deviation_pct', null);
+});

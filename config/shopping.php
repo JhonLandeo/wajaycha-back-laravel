@@ -29,6 +29,11 @@ return [
 
     'grocery_category_name' => '🛒 Supermercado',
 
+    // Margen aceptado, por persona y día, entre las calorías del menú y
+    // `daily_calorie_target`. Fuera de este porcentaje el día se marca como
+    // `exceso` o `deficit` (ADR-0031).
+    'day_calorie_tolerance_pct' => 10,
+
     // Productos que no se usan para dejar sobras de un almuerzo a la cena:
     // son los más delicados de conservar. La lista es por slug del catálogo.
     'leftover_unsafe_slugs' => ['pescado-fresco', 'mariscos'],

@@ -1108,10 +1108,12 @@ PROMPT;
     ): ?array {
         if ($drinkId > 0 && $drinkId !== $mainId) {
             $drink = $this->findCandidate($candidates, $drinkId);
+            $main = $this->findCandidate($candidates, $mainId);
 
             if ($drink !== null
                 && $this->canUseDrink($drinkId, $usage)
-                && $drink->course === RecipeCourse::Drink) {
+                && $drink->course === RecipeCourse::Drink
+                && ! $this->sharesBaseWithMain($drink, $main)) {
                 return [
                     'recipe' => $drink,
                     'evaluation' => $this->evaluate($drink, (int) $settings->household_size, $available),
@@ -1164,6 +1166,19 @@ PROMPT;
             return null;
         }
 
+        // Una bebida que repite la base del plato (quinoa en el plato y en el
+        // batido) es redundante; se prefiere otra si existe. Si todas comparten
+        // la base, se mantiene la bebida para no dejar el desayuno sin acompañar.
+        $main = $this->findCandidate($candidates, $mainId);
+        $nonRedundant = array_values(array_filter(
+            $drinks,
+            fn (Recipe $recipe): bool => ! $this->sharesBaseWithMain($recipe, $main),
+        ));
+
+        if ($nonRedundant !== []) {
+            $drinks = $nonRedundant;
+        }
+
         $usable = array_values(array_filter(
             $drinks,
             fn (Recipe $recipe): bool => $this->canUseDrink((int) $recipe->id, $usage),
@@ -1207,6 +1222,30 @@ PROMPT;
     private function canUseDrink(int $recipeId, array $usage): bool
     {
         return ($usage[$recipeId] ?? 0) < self::MAX_RECIPE_OCCURRENCES;
+    }
+
+    /**
+     * La bebida comparte al menos un producto con el plato principal.
+     */
+    private function sharesBaseWithMain(Recipe $drink, ?Recipe $main): bool
+    {
+        if ($main === null) {
+            return false;
+        }
+
+        $mainProductIds = [];
+
+        foreach ($main->ingredients as $ingredient) {
+            $mainProductIds[(int) $ingredient->product_id] = true;
+        }
+
+        foreach ($drink->ingredients as $ingredient) {
+            if (isset($mainProductIds[(int) $ingredient->product_id])) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

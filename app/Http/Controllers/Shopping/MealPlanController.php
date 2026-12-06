@@ -93,6 +93,7 @@ final class MealPlanController extends Controller
                     ->map(fn (MealPlanEntry $entry): array => $this->presenter->entry($entry))
                     ->values()
                     ->all(),
+                'day_nutrition' => $this->presenter->dayNutrition($preview['entries'], $settings),
             ],
         ]);
     }
@@ -313,6 +314,7 @@ final class MealPlanController extends Controller
             'settings' => $this->presenter->settings($settings),
             'entries' => $entries->map(fn (MealPlanEntry $entry): array => $this->presenter->entry($entry))->values()->all(),
             'pending' => $pending->map(fn (MealPlanEntry $entry): array => $this->presenter->entry($entry))->values()->all(),
+            'day_nutrition' => $this->presenter->dayNutrition($entries, $settings),
         ];
     }
 
