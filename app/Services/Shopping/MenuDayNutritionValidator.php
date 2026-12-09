@@ -41,6 +41,7 @@ final class MenuDayNutritionValidator
      */
     public function summarize(iterable $entries, MealPlanSettings $settings): array
     {
+        /** @var array<string, array{nutrition: Nutrition|null, entries: int}> $byDate */
         $byDate = [];
 
         foreach ($entries as $entry) {
