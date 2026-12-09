@@ -53,8 +53,10 @@ class CategorizationService
         // Si el mensaje es taxi y la categoria es tambien taxi, entonces hacemos match aunque la entidad diga "Bodega El Chino". --- IGNORE ---
         if (! empty($message)) {
             $categoryIdByMessage = Category::where('user_id', $userId)
-                ->where('name', 'ilike', '%'.$message.'%')
+                ->whereRaw('name ~* ?', ['\y'.preg_quote($message, '/').'\y'])
                 ->whereNotNull('parent_id')
+                ->orderByRaw('length(name) ASC')
+                ->orderBy('id')
                 ->value('id');
 
             Log::info('[CAT] Búsqueda por nombre de categoría '.Redact::text($message)
