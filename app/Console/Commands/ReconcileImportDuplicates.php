@@ -12,6 +12,7 @@ use App\Models\ReconciliationCandidate;
 use App\Models\Transaction;
 use App\Services\Reconciliation\ReconciliationLinker;
 use Carbon\Carbon;
+use Closure;
 use Illuminate\Console\Command;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\UniqueConstraintViolationException;
@@ -203,11 +204,12 @@ class ReconcileImportDuplicates extends Command
      * dedujo que el desglose por tipo era codigo muerto.
      *
      * @param  Collection<int, Transaction>  $visible
+     * @param  (\Closure(Transaction): string)|null  $key
      * @return array<int, array{user_id: int, master: int, satellites: int[], amount: float, type: string}>
      */
     private function duplicateGroups(
         Collection $visible,
-        ?callable $key = null,
+        ?\Closure $key = null,
         int $tolerance = self::TOLERANCE_SECONDS,
         bool $differentDetailOnly = false,
     ): array {
@@ -339,11 +341,12 @@ class ReconcileImportDuplicates extends Command
      * itself is not a twin of anything else: it is that row's own satellite.
      *
      * @param  Collection<int, Transaction>  $rows
+     * @param  (\Closure(Transaction): string)|null  $key
      * @return list<array{user_id: int, row: int, twin: int, root: int, amount: float, type: string}>
      */
     private function reimportsOfAbsorbedRows(
         Collection $rows,
-        ?callable $key = null,
+        ?\Closure $key = null,
         int $tolerance = self::TOLERANCE_SECONDS,
         bool $differentDetailOnly = false,
     ): array {
