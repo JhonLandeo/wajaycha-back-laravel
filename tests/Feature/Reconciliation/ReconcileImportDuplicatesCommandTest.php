@@ -525,3 +525,52 @@ it('adopta el reparto de la copia cuando la fila que sobrevive no tiene nada', f
         ->and((float) $masterSplits->sum('amount'))->toBe(29.90)
         ->and($repetida->fresh()->matched_transaction_id)->toBe($primera->id);
 });
+
+it('empareja dos Yape con Detail distinto al mismo segundo', function () {
+    $user = User::factory()->create();
+    $primeraDetail = merchant($user, 'Nilda Ric*');
+    $segundaDetail = merchant($user, 'Yape Nilda Ric');
+
+    $primera = importedRow($user, $primeraDetail, '57.30', '2026-07-01 16:50:17');
+    $reimportada = importedRow($user, $segundaDetail, '57.30', '2026-07-01 16:50:17');
+
+    // Entity Resolution resolvio el mismo comercio a dos `Detail` en dos
+    // importaciones. El pase por `Detail` no las ve; el de instante exacto si.
+    $this->artisan('transactions:reconcile-import-duplicates --apply')->assertSuccessful();
+
+    expect($reimportada->fresh()->matched_transaction_id)->toBe($primera->id);
+});
+
+it('no empareja dos Yape con Detail distinto si el segundo difiere', function () {
+    $user = User::factory()->create();
+    $primeraDetail = merchant($user, 'Nilda Ric*');
+    $segundaDetail = merchant($user, 'Yape Nilda Ric');
+
+    $primera = importedRow($user, $primeraDetail, '57.30', '2026-07-01 16:50:17');
+    $otra = importedRow($user, $segundaDetail, '57.30', '2026-07-01 16:50:22');
+
+    // Sin el mismo segundo, un `Detail` distinto no alcanza: dos pagos del mismo
+    // monto dentro de un minuto podrian ser movimientos distintos.
+    $this->artisan('transactions:reconcile-import-duplicates --apply')->assertSuccessful();
+
+    expect($primera->fresh()->matched_transaction_id)->toBeNull()
+        ->and($otra->fresh()->matched_transaction_id)->toBeNull();
+});
+
+it('une al maestro BCP la reimportacion con Detail distinto', function () {
+    $user = User::factory()->create();
+    $primeraDetail = merchant($user, 'Nilda Ric*');
+    $segundaDetail = merchant($user, 'Yape Nilda Ric');
+
+    $extracto = statementRow($user, '57.30', '2026-07-01 00:00:00');
+    $vieja = absorbedBy(importedRow($user, $primeraDetail, '57.30', '2026-07-01 16:50:17'), $extracto);
+    $reimportada = importedRow($user, $segundaDetail, '57.30', '2026-07-01 16:50:17');
+
+    $this->artisan('transactions:reconcile-import-duplicates --apply')->assertSuccessful();
+
+    // La copia nueva va directo al extracto aunque su `Detail` sea distinto del
+    // de la gemela ya absorbida, y sin dejar cadena.
+    expect($reimportada->fresh()->matched_transaction_id)->toBe($extracto->id)
+        ->and($vieja->fresh()->matched_transaction_id)->toBe($extracto->id)
+        ->and($extracto->fresh()->matched_transaction_id)->toBeNull();
+});

@@ -65,6 +65,9 @@ class ReconcileImportDuplicates extends Command
     public function handle(): int
     {
         $rows = $this->importRows();
+
+        // Pase 1: mismo `Detail` dentro de los sesenta segundos del importador.
+        // Es el comportamiento de siempre y no cambia.
         $reimports = $this->reimportsOfAbsorbedRows($rows);
 
         // Una reimportacion se va con su raiz y no entra a los grupos de visibles:
@@ -74,6 +77,32 @@ class ReconcileImportDuplicates extends Command
         $reimported = array_flip(array_map(static fn (array $r): int => $r['row'], $reimports));
         $groups = $this->duplicateGroups($rows->filter(
             static fn (Transaction $t): bool => $t->matched_transaction_id === null && ! isset($reimported[(int) $t->id])
+        ));
+
+        // Pase 2: el mismo movimiento importado dos veces a la MISMA hora exacta
+        // aunque el `Detail` haya quedado distinto. Entity Resolution puede
+        // resolver el mismo comercio a dos `Detail` en dos importaciones —"Nilda
+        // Ric*" y "Yape Nilda Ric"— y entonces el control por `Detail` del pase 1
+        // no las ve. Solo se miran filas que el pase 1 no toco, y solo si caen en
+        // el mismo segundo: ampliar la ventana fusionaria dos pagos distintos del
+        // mismo monto, que en un libro contable es peor que dejar un duplicado.
+        $involved = $this->involvedIds($reimports, $groups);
+        $remaining = $rows->reject(static fn (Transaction $t): bool => isset($involved[(int) $t->id]));
+        $exactKey = fn (Transaction $t): string => $this->exactKey($t);
+
+        $reimports = array_merge(
+            $reimports,
+            $this->reimportsOfAbsorbedRows($remaining, $exactKey, 0, true),
+        );
+
+        $reimportedExact = array_flip(array_map(static fn (array $r): int => $r['row'], $reimports));
+        $groups = array_merge($groups, $this->duplicateGroups(
+            $remaining->filter(
+                static fn (Transaction $t): bool => $t->matched_transaction_id === null && ! isset($reimportedExact[(int) $t->id])
+            ),
+            $exactKey,
+            0,
+            true,
         ));
 
         if ($groups === [] && $reimports === []) {
@@ -121,6 +150,27 @@ class ReconcileImportDuplicates extends Command
             $reconciled += $this->reconcile($group['user_id'], $group['master'], $group['satellites']);
         }
 
+        // Un enlace posterior de este mismo run puede convertir en satelite al
+        // maestro que uso un enlace anterior, y un satelite viejo puede colgar de
+        // una fila que ahora es satelite. En ambos casos queda una cadena. Se
+        // resuelve cada satelite a su raiz real: es totals-neutral —la raiz sigue
+        // siendo la unica que cuenta— y deja la estructura plana.
+        $chained = Transaction::query()
+            ->select(['id', 'matched_transaction_id'])
+            ->whereNotNull('matched_transaction_id')
+            ->whereIn('matched_transaction_id', function ($query): void {
+                $query->select('id')->from('transactions')->whereNotNull('matched_transaction_id');
+            })
+            ->get();
+
+        foreach ($chained as $chainedRow) {
+            $root = $this->resolveRoot((int) $chainedRow->matched_transaction_id, (int) $chainedRow->id);
+
+            if ($root !== null && $root !== (int) $chainedRow->matched_transaction_id) {
+                Transaction::query()->whereKey($chainedRow->id)->update(['matched_transaction_id' => $root]);
+            }
+        }
+
         $this->info("Se conciliaron {$reconciled} fila(s). Ninguna se borró: dejaron de contar.");
         $this->line('Revisables y reversibles desde /reconciliation-candidates/auto-merged.');
 
@@ -155,15 +205,20 @@ class ReconcileImportDuplicates extends Command
      * @param  Collection<int, Transaction>  $visible
      * @return array<int, array{user_id: int, master: int, satellites: int[], amount: float, type: string}>
      */
-    private function duplicateGroups(Collection $visible): array
-    {
+    private function duplicateGroups(
+        Collection $visible,
+        ?callable $key = null,
+        int $tolerance = self::TOLERANCE_SECONDS,
+        bool $differentDetailOnly = false,
+    ): array {
+        $key ??= fn (Transaction $t): string => $this->movementKey($t);
         $groups = [];
 
-        foreach ($visible->groupBy(fn (Transaction $t): string => $this->movementKey($t)) as $sameMovement) {
+        foreach ($visible->groupBy($key) as $sameMovement) {
             $master = null;
 
             foreach ($sameMovement as $row) {
-                if ($master === null || $this->secondsBetween($master, $row) > self::TOLERANCE_SECONDS) {
+                if ($master === null || $this->secondsBetween($master, $row) > $tolerance) {
                     $master = $row;
                     $groups[$master->id] = [
                         'user_id' => (int) $row->user_id,
@@ -173,6 +228,13 @@ class ReconcileImportDuplicates extends Command
                         'type' => (string) $row->type_transaction,
                     ];
 
+                    continue;
+                }
+
+                // En el pase por instante exacto, dos filas con el MISMO `Detail`
+                // ya las resolvio el pase 1; agruparlas otra vez solo sumaria
+                // intentos que el indice unico rechaza.
+                if ($differentDetailOnly && (int) $master->detail_id === (int) $row->detail_id) {
                     continue;
                 }
 
@@ -219,6 +281,53 @@ class ReconcileImportDuplicates extends Command
     }
 
     /**
+     * La misma identidad de movimiento SIN el `Detail`.
+     *
+     * Existe porque Entity Resolution puede resolver el mismo comercio a dos
+     * `Detail` en dos importaciones. El segundo pase solo la usa con timestamp
+     * exacto, donde el `Detail` deja de aportar y su ausencia es justamente lo
+     * que destraba al reimport.
+     */
+    private function exactKey(Transaction $t): string
+    {
+        return implode('|', [
+            $t->user_id,
+            $t->amount,
+            $t->type_transaction,
+            $t->message ?? '',
+        ]);
+    }
+
+    /**
+     * Ids que el pase 1 ya decidio, para que el pase 2 no los vuelva a tocar y no
+     * arme una cadena satelite -> satelite.
+     *
+     * @param  array<int, array{row: int, twin: int, root: int}>  $reimports
+     * @param  array<int, array{master: int, satellites: int[]}>  $groups
+     * @return array<int, true>
+     */
+    private function involvedIds(array $reimports, array $groups): array
+    {
+        $ids = [];
+
+        foreach ($reimports as $reimport) {
+            $ids[$reimport['row']] = true;
+            $ids[$reimport['twin']] = true;
+            $ids[$reimport['root']] = true;
+        }
+
+        foreach ($groups as $group) {
+            $ids[$group['master']] = true;
+
+            foreach ($group['satellites'] as $satellite) {
+                $ids[$satellite] = true;
+            }
+        }
+
+        return $ids;
+    }
+
+    /**
      * Visible re-imports whose twin already stopped counting.
      *
      * Same key and same sixty seconds as the visible pass, but the twin is a
@@ -232,8 +341,13 @@ class ReconcileImportDuplicates extends Command
      * @param  Collection<int, Transaction>  $rows
      * @return list<array{user_id: int, row: int, twin: int, root: int, amount: float, type: string}>
      */
-    private function reimportsOfAbsorbedRows(Collection $rows): array
-    {
+    private function reimportsOfAbsorbedRows(
+        Collection $rows,
+        ?callable $key = null,
+        int $tolerance = self::TOLERANCE_SECONDS,
+        bool $differentDetailOnly = false,
+    ): array {
+        $key ??= fn (Transaction $t): string => $this->movementKey($t);
         $parents = [];
 
         foreach ($rows as $row) {
@@ -245,7 +359,7 @@ class ReconcileImportDuplicates extends Command
 
         $reimports = [];
 
-        foreach ($rows->groupBy(fn (Transaction $t): string => $this->movementKey($t)) as $sameMovement) {
+        foreach ($rows->groupBy($key) as $sameMovement) {
             $absorbed = $sameMovement->filter(static fn (Transaction $t): bool => $t->matched_transaction_id !== null);
 
             if ($absorbed->isEmpty()) {
@@ -258,7 +372,8 @@ class ReconcileImportDuplicates extends Command
                 }
 
                 $twins = $absorbed
-                    ->filter(fn (Transaction $twin): bool => $this->secondsBetween($row, $twin) <= self::TOLERANCE_SECONDS)
+                    ->filter(fn (Transaction $twin): bool => $this->secondsBetween($row, $twin) <= $tolerance
+                        && (! $differentDetailOnly || (int) $twin->detail_id !== (int) $row->detail_id))
                     ->sortBy([
                         fn (Transaction $a, Transaction $b): int => $this->secondsBetween($row, $a) <=> $this->secondsBetween($row, $b),
                         static fn (Transaction $a, Transaction $b): int => $a->id <=> $b->id,
@@ -370,6 +485,38 @@ class ReconcileImportDuplicates extends Command
     }
 
     /**
+     * La fila que realmente cuenta en la cadena que empieza en `$startId`: la
+     * primera sin `matched_transaction_id`.
+     *
+     * Se lee en vivo, no de la foto que armo el pase, porque aplicar un par de
+     * este mismo run puede convertir al maestro en satelite. Enlazar a un
+     * satelite dejaria una cadena, y `fn_get_transactions` solo cuenta filas con
+     * `matched_transaction_id IS NULL`: la fila del extremo desapareceria de los
+     * totales. Devuelve null si la cadena pasa por `$excluded` o se muerde la cola.
+     */
+    private function resolveRoot(int $startId, int $excluded): ?int
+    {
+        $seen = [];
+        $id = $startId;
+
+        while (true) {
+            if ($id === $excluded || isset($seen[$id])) {
+                return null;
+            }
+
+            $seen[$id] = true;
+
+            $matched = Transaction::query()->whereKey($id)->value('matched_transaction_id');
+
+            if ($matched === null) {
+                return $id;
+            }
+
+            $id = (int) $matched;
+        }
+    }
+
+    /**
      * @param  int[]  $satelliteIds
      */
     private function reconcile(int $userId, int $masterId, array $satelliteIds): int
@@ -384,6 +531,16 @@ class ReconcileImportDuplicates extends Command
             $satellites = Transaction::query()->whereKey($satelliteIds)->get()->keyBy('id');
 
             foreach ($satelliteIds as $satelliteId) {
+                // El maestro se resolvera de nuevo en cada iteracion: un par
+                // anterior de este mismo run pudo convertirlo en satelite, y
+                // enlazar a un satelite dejaría una cadena que saca la fila del
+                // extremo de todos los totales.
+                $root = $this->resolveRoot($masterId, $satelliteId);
+
+                if ($root === null) {
+                    continue;
+                }
+
                 try {
                     // Savepoint propio, por la misma razon que
                     // `ChannelLinkTokenRedeemer` ya documenta: en PostgreSQL una
@@ -412,7 +569,7 @@ class ReconcileImportDuplicates extends Command
                     continue;
                 }
 
-                Transaction::whereKey($satelliteId)->update(['matched_transaction_id' => $masterId]);
+                Transaction::whereKey($satelliteId)->update(['matched_transaction_id' => $root]);
 
                 if ($master !== null && isset($satellites[$satelliteId])) {
                     $this->linker->adoptSplits($master, $satellites[$satelliteId]);
@@ -439,6 +596,12 @@ class ReconcileImportDuplicates extends Command
     private function reconcileReimport(array $reimport): int
     {
         return DB::transaction(function () use ($reimport): int {
+            $rootId = $this->resolveRoot($reimport['root'], $reimport['row']);
+
+            if ($rootId === null) {
+                return 0;
+            }
+
             try {
                 // Savepoint propio por la misma razon que en `reconcile()`.
                 DB::transaction(fn () => ReconciliationCandidate::create([
@@ -458,14 +621,18 @@ class ReconcileImportDuplicates extends Command
 
             $rows = Transaction::query()
                 ->select(['id', 'category_id', 'matched_transaction_id'])
-                ->whereKey([$reimport['row'], $reimport['root']])
+                ->whereKey([$reimport['row'], $rootId])
                 ->get()
                 ->keyBy('id');
 
             $row = $rows->get($reimport['row']);
-            $root = $rows->get($reimport['root']);
+            $root = $rows->get($rootId);
 
-            $row->update(['matched_transaction_id' => $reimport['root']]);
+            if ($row === null || $root === null) {
+                return 0;
+            }
+
+            $row->update(['matched_transaction_id' => $rootId]);
             $this->linker->inheritCategory($root, $row);
 
             return 1;

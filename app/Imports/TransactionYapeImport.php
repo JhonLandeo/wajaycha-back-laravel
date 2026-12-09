@@ -175,14 +175,24 @@ class TransactionYapeImport implements ToModel, WithHeadingRow
         return Transaction::query()
             ->where('user_id', $this->userId)
             ->where('source_type', SourceType::IMPORT_APP->value)
-            ->where('detail_id', $detailId)
             ->where('amount', $amount)
             ->where('type_transaction', $typeTransaction)
             ->whereRaw("coalesce(message, '') = coalesce(?, '')", [$message])
-            ->whereBetween('date_operation', [
-                Carbon::parse($dateOperation)->subSeconds($tolerance),
-                Carbon::parse($dateOperation)->addSeconds($tolerance),
-            ])
+            ->where(function ($query) use ($detailId, $tolerance, $dateOperation): void {
+                $query->where(function ($sameDetail) use ($detailId, $tolerance, $dateOperation): void {
+                    $sameDetail->where('detail_id', $detailId)
+                        ->whereBetween('date_operation', [
+                            Carbon::parse($dateOperation)->subSeconds($tolerance),
+                            Carbon::parse($dateOperation)->addSeconds($tolerance),
+                        ]);
+                })->orWhere(function ($sameInstant) use ($dateOperation): void {
+                    // El mismo movimiento puede resolverse a dos `Detail` distintos
+                    // en dos importaciones ("Nilda Ric*" y "Yape Nilda Ric"). El
+                    // instante exacto lo reconoce igual: dos pagos distintos con el
+                    // mismo monto al mismo segundo es improbable.
+                    $sameInstant->where('date_operation', $dateOperation);
+                });
+            })
             ->exists();
     }
 }

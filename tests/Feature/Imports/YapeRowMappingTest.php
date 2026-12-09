@@ -13,7 +13,9 @@ declare(strict_types=1);
  * so driving it directly tests the same contract without an xlsx fixture.
  */
 
+use App\Enums\SourceType;
 use App\Imports\TransactionYapeImport;
+use App\Models\Detail;
 use App\Models\Transaction;
 use App\Models\User;
 use Carbon\Carbon;
@@ -284,6 +286,38 @@ it('descarta el duplicado aunque la copia anterior ya sea satelite de un extract
 
     expect($second)->toBeNull()
         ->and(Transaction::query()->where('user_id', $user->id)->count())->toBe(2);
+});
+
+it('descarta el duplicado aunque haya quedado en un Detail distinto', function () {
+    $user = User::factory()->create();
+
+    // La copia vieja quedo colgada de otro Detail porque Entity Resolution la
+    // resolvio distinto en otra importacion. Es el mismo movimiento: mismo monto,
+    // tipo, mensaje e instante exacto, asi que reimportarlo no puede contarlo dos
+    // veces aunque el `Detail` no coincida.
+    $otroDetail = Detail::factory()->create([
+        'user_id' => $user->id,
+        'description' => 'NILDA RICSE',
+        'entity_clean' => 'nilda ricse tovar',
+    ]);
+
+    Transaction::create([
+        'user_id' => $user->id,
+        'detail_id' => $otroDetail->id,
+        'amount' => '25.50',
+        'type_transaction' => 'expense',
+        'date_operation' => '2026-03-15 14:30:00',
+        'message' => 'Pago de pan',
+        'source_type' => SourceType::IMPORT_APP->value,
+        'is_manual' => false,
+    ]);
+
+    $second = (new TransactionYapeImport($user->id))->model(yapeRow([
+        'Destino' => 'PANADERIA SAN MARTIN',
+    ]));
+
+    expect($second)->toBeNull()
+        ->and(Transaction::query()->where('user_id', $user->id)->count())->toBe(1);
 });
 
 // -------------------------------------------------------- the defect under test
