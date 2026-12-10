@@ -6,9 +6,11 @@ use App\Http\Controllers\CategoryController;
 use App\Http\Controllers\CategoryRuleController;
 use App\Http\Controllers\DashboardController;
 use App\Http\Controllers\DetailsController;
+use App\Http\Controllers\FinancialPlanController;
 use App\Http\Controllers\ImportController;
 use App\Http\Controllers\IncomeSourceController;
 use App\Http\Controllers\ParetoClassificationController;
+use App\Http\Controllers\RecapController;
 use App\Http\Controllers\Reconciliation\ReconciliationCandidateController;
 use App\Http\Controllers\TagsController;
 use App\Http\Controllers\TransactionsController;
@@ -68,6 +70,14 @@ Route::middleware([JwtMiddleware::class])->group(function () {
     Route::post('reconciliation-candidates/{candidate}/confirm', [ReconciliationCandidateController::class, 'confirm']);
     Route::post('reconciliation-candidates/{candidate}/reject', [ReconciliationCandidateController::class, 'reject']);
     Route::post('reconciliation-candidates/{candidate}/undo', [ReconciliationCandidateController::class, 'undo']);
+
+    // Recap anual ("Wrapped"): los años con datos y el retrato de uno.
+    Route::get('recap', [RecapController::class, 'index']);
+    Route::get('recap/{year}', [RecapController::class, 'show'])->whereNumber('year');
+
+    // Las reglas financieras del usuario (enough, ahorro, generosidad, colchón).
+    Route::get('financial-plan', [FinancialPlanController::class, 'show']);
+    Route::put('financial-plan', [FinancialPlanController::class, 'update']);
 
     Route::get('all-categories', [CategoryController::class, 'all']);
     Route::get('all-pareto-classification', [ParetoClassificationController::class, 'all']);
